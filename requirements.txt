@@ -1,0 +1,10 @@
+# Live AWS scanning (optional — only needed for --live flag)
+boto3>=1.34.0
+python-dotenv>=1.0.0
+
+# Config file parsing
+pyyaml>=6.0          # YAML input support (CloudFormation, Kubernetes configs)
+python-hcl2>=4.3.0   # HCL/Terraform input support (optional, graceful degradation if absent)
+
+# Testing
+pytest>=7.4.0
