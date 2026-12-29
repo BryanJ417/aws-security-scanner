@@ -147,7 +147,7 @@ Missing encryption is LOW because [S3 has encrypted all new objects by default s
 
 ### References used in findings
 
-CIS numbers refer to the **CIS AWS Foundations Benchmark v5.0.0**, checked against the [AWS Security Hub mapping](https://docs.aws.amazon.com/securityhub/latest/userguide/cis-aws-foundations-benchmark.html). CIS has since published v7.0.0, and its numbering may differ. Checks with no matching CIS recommendation cite Security Hub controls, NIST SP 800-53, MITRE ATT&CK or AWS documentation instead. The one exception is CloudWatch Logs integration, which was 3.4 in CIS v1.4.0 and has been removed since.
+CIS numbers refer to the **CIS AWS Foundations Benchmark v5.0.0**, checked against the [AWS Security Hub mapping](https://docs.aws.amazon.com/securityhub/latest/userguide/cis-aws-foundations-benchmark.html) and, for 1.15 and 1.17, which Security Hub does not map, the Tenable audit lists for v5.0.0. CIS has since published v7.0.0, and its numbering may differ. Checks with no matching CIS recommendation cite Security Hub controls, NIST SP 800-53, MITRE ATT&CK or AWS documentation instead. The one exception is CloudWatch Logs integration, which was 3.4 in CIS v1.4.0 and has been removed since.
 
 ---
 
