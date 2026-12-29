@@ -35,7 +35,6 @@ def _load_all() -> None:
 
 
 def get_all_checks() -> List[Callable]:
-    """Return every registered check function, importing modules on first call."""
-    if not _REGISTRY:
-        _load_all()
+    """Return every registered check function, importing any detector not yet loaded."""
+    _load_all()
     return list(_REGISTRY)

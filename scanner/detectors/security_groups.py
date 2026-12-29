@@ -2,23 +2,23 @@
 
 Checks
 ------
-- SSH (22) or RDP (3389) open to 0.0.0.0/0 or ::/0        CRITICAL
-- All traffic (-1) inbound allowed from 0.0.0.0/0           CRITICAL
-- Database ports exposed to internet                         HIGH
-- Admin ports (WinRM 5985/5986) open to 0.0.0.0/0           HIGH
-- [deep] Lateral movement: unrestricted intra-VPC traffic    MEDIUM
+- All traffic (-1) inbound allowed from 0.0.0.0/0 or ::/0    CRITICAL
+- SSH (22) or RDP (3389) open to the internet                CRITICAL
+- WinRM (5985/5986) or Telnet (23) open to the internet      HIGH
+- Database ports open to the internet                        HIGH
 - Overly permissive egress (all traffic to 0.0.0.0/0)        MEDIUM
+- [deep] All traffic allowed from another security group     MEDIUM
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List
 
 from scanner.detectors import register
+from scanner.helpers import as_list, cfn_resources
 from scanner.report import Finding
-
-_OPEN_CIDRS = {"0.0.0.0/0", "::/0"}
 
 _DB_PORTS = {
     3306: "MySQL/MariaDB",
@@ -62,63 +62,54 @@ def _extract_sgs(data: Dict) -> List[Dict]:
     if "GroupId" in data and "IpPermissions" in data:
         sgs.append(data)
 
-    # CloudFormation
-    for res_name, res in data.get("Resources", {}).items():
-        if not isinstance(res, dict):
-            continue
-        if res.get("Type") == "AWS::EC2::SecurityGroup":
-            props = res.get("Properties", {})
-            if isinstance(props, dict):
-                # Normalize CFN to CLI shape
-                ingress = props.get("SecurityGroupIngress", [])
-                egress = props.get("SecurityGroupEgress", [])
-                sgs.append({
-                    "_name": res_name,
-                    "_cfn": True,
-                    "GroupId": res_name,
-                    "GroupName": props.get("GroupDescription", res_name),
-                    "IpPermissions": _normalize_cfn_rules(ingress),
-                    "IpPermissionsEgress": _normalize_cfn_rules(egress),
-                })
+    # CloudFormation, normalized to the CLI shape
+    for name, props in cfn_resources(data, "AWS::EC2::SecurityGroup"):
+        group_name = props.get("GroupName")
+        sgs.append({
+            "GroupId": name,
+            "GroupName": group_name if isinstance(group_name, str) else name,
+            "IpPermissions": _normalize_cfn_rules(props.get("SecurityGroupIngress")),
+            "IpPermissionsEgress": _normalize_cfn_rules(props.get("SecurityGroupEgress")),
+        })
+    # Rules declared as their own resources
+    for name, props in cfn_resources(data, "AWS::EC2::SecurityGroupIngress"):
+        sgs.append({"GroupId": name, "GroupName": name, "IpPermissions": _normalize_cfn_rules(props)})
+    for name, props in cfn_resources(data, "AWS::EC2::SecurityGroupEgress"):
+        sgs.append({"GroupId": name, "GroupName": name, "IpPermissionsEgress": _normalize_cfn_rules(props)})
 
     return sgs
 
 
 def _normalize_cfn_rules(rules: Any) -> List[Dict]:
     """Convert CloudFormation SecurityGroupIngress/Egress to CLI IpPermissions shape."""
-    if not isinstance(rules, list):
-        return []
     normalized = []
-    for rule in rules:
+    for rule in as_list(rules):
         if not isinstance(rule, dict):
             continue
-        cidr = rule.get("CidrIp", rule.get("CidrIpv6", ""))
-        from_port = rule.get("FromPort", -1)
-        to_port = rule.get("ToPort", -1)
-        proto = rule.get("IpProtocol", "-1")
-        norm: Dict[str, Any] = {
-            "IpProtocol": str(proto),
-            "FromPort": from_port,
-            "ToPort": to_port,
-        }
-        if cidr:
-            if ":" in cidr:
-                norm["Ipv6Ranges"] = [{"CidrIpv6": cidr}]
-            else:
-                norm["IpRanges"] = [{"CidrIp": cidr}]
-        normalized.append(norm)
+        source = rule.get("SourceSecurityGroupId") or rule.get("SourceSecurityGroupName")
+        normalized.append({
+            "IpProtocol": str(rule.get("IpProtocol", "-1")),
+            "FromPort": rule.get("FromPort", -1),
+            "ToPort": rule.get("ToPort", -1),
+            "IpRanges": [{"CidrIp": rule["CidrIp"]}] if "CidrIp" in rule else [],
+            "Ipv6Ranges": [{"CidrIpv6": rule["CidrIpv6"]}] if "CidrIpv6" in rule else [],
+            "UserIdGroupPairs": [{"GroupId": source}] if source else [],
+        })
     return normalized
 
 
+def _is_open(cidr: Any) -> bool:
+    """True for 0.0.0.0/0 and ::/0. Parameters and references cannot be judged."""
+    try:
+        return ipaddress.ip_network(str(cidr), strict=False).prefixlen == 0
+    except ValueError:
+        return False
+
+
 def _get_open_cidrs_in_rule(rule: Dict) -> List[str]:
-    open_cidrs = []
-    for ip_range in rule.get("IpRanges", []):
-        if isinstance(ip_range, dict) and ip_range.get("CidrIp") in _OPEN_CIDRS:
-            open_cidrs.append(ip_range["CidrIp"])
-    for ip_range in rule.get("Ipv6Ranges", []):
-        if isinstance(ip_range, dict) and ip_range.get("CidrIpv6") in _OPEN_CIDRS:
-            open_cidrs.append(ip_range["CidrIpv6"])
-    return open_cidrs
+    ranges = [(r, "CidrIp") for r in as_list(rule.get("IpRanges"))]
+    ranges += [(r, "CidrIpv6") for r in as_list(rule.get("Ipv6Ranges"))]
+    return [r[key] for r, key in ranges if isinstance(r, dict) and _is_open(r.get(key))]
 
 
 def _port_in_range(port: int, from_port: Any, to_port: Any) -> bool:
@@ -129,12 +120,15 @@ def _port_in_range(port: int, from_port: Any, to_port: Any) -> bool:
 
 
 def _rule_allows_port(rule: Dict, port: int) -> bool:
-    proto = str(rule.get("IpProtocol", ""))
-    if proto == "-1":
-        return True  # All traffic
-    if proto not in ("tcp", "6", "udp", "17"):
+    """True if a TCP rule covers `port` (UDP is only relevant for RDP).
+
+    All-traffic rules (-1) are left to _check_all_traffic_open, so that one rule does
+    not turn into a separate finding for every port in the tables above.
+    """
+    proto = str(rule.get("IpProtocol", "")).lower()
+    if proto not in ("tcp", "6") and not (proto in ("udp", "17") and port == 3389):
         return False
-    return _port_in_range(port, rule.get("FromPort", -1), rule.get("ToPort", -1))
+    return _port_in_range(port, rule.get("FromPort"), rule.get("ToPort"))
 
 
 # ── checks ────────────────────────────────────────────────────────────────────
@@ -173,15 +167,14 @@ def _check_admin_ports_open(sgs: List[Dict]) -> List[Finding]:
                         ),
                         evidence=_snippet(rule),
                         remediation=[
-                            f"Remove the 0.0.0.0/0 rule for port {port} from security group {sg_id}.",
+                            f"Remove the {', '.join(open_cidrs)} rule for port {port} from security group {sg_id}.",
                             f"Restrict to specific known IP ranges (VPN CIDR, jump host IP).",
                             "Use AWS Systems Manager Session Manager for SSH/RDP instead of "
                             "exposing management ports.",
-                            "Enable AWS Security Hub finding: EC2.14 / EC2.18.",
                         ],
                         reference=(
-                            "CIS AWS Foundations Benchmark v1.4 §5.2, §5.3; "
-                            "AWS Security Hub EC2.14"
+                            "CIS AWS Foundations Benchmark v5.0.0 5.3 (IPv4), 5.4 (IPv6)"
+                            if port in (22, 3389) else "AWS Security Hub EC2.18"
                         ),
                     ))
     return findings
@@ -222,7 +215,7 @@ def _check_all_traffic_open(sgs: List[Dict]) -> List[Finding]:
                         "Apply the principle of least privilege to all security group rules.",
                         "Enable VPC Flow Logs to audit actual traffic before tightening rules.",
                     ],
-                    reference="CIS AWS Foundations Benchmark v1.4 §5.4; AWS Security Hub EC2.19",
+                    reference="CIS AWS Foundations Benchmark v5.0.0 5.3 (IPv4), 5.4 (IPv6); AWS Security Hub EC2.18",
                 ))
     return findings
 
@@ -254,8 +247,8 @@ def _check_database_ports_open(sgs: List[Dict]) -> List[Finding]:
                         ),
                         impact=(
                             f"The {db_name} database is directly accessible from the internet. "
-                            "SQL injection, brute force, and exploitation of database CVEs "
-                            "are all possible without network-level protection."
+                            "Brute force and exploitation of database CVEs "
+                            "are possible without network-level protection."
                         ),
                         evidence=_snippet(rule),
                         remediation=[
@@ -264,10 +257,7 @@ def _check_database_ports_open(sgs: List[Dict]) -> List[Finding]:
                             "Allow access only from application server security groups, not CIDRs.",
                             "Use VPC peering or PrivateLink for cross-service database access.",
                         ],
-                        reference=(
-                            f"CIS AWS Foundations Benchmark v1.4 §5.x; "
-                            f"AWS Security Hub RDS.2"
-                        ),
+                        reference="AWS Security Hub EC2.18",
                     ))
     return findings
 
@@ -305,7 +295,7 @@ def _check_permissive_egress(sgs: List[Dict]) -> List[Finding]:
                         "Deploy an egress filtering proxy (AWS Network Firewall) for internet access.",
                         "Enable VPC Flow Logs to identify actual outbound traffic patterns first.",
                     ],
-                    reference="CIS AWS Foundations Benchmark v1.4 §5.5; AWS VPC Best Practices",
+                    reference="AWS VPC User Guide: Security best practices",
                 ))
     return findings
 
@@ -321,7 +311,7 @@ def _check_lateral_movement(sgs: List[Dict]) -> List[Finding]:
             if str(rule.get("IpProtocol", "")) != "-1":
                 continue
             for pair in rule.get("UserIdGroupPairs", []):
-                if isinstance(pair, dict) and pair.get("GroupId"):
+                if isinstance(pair, dict) and pair.get("GroupId") not in (None, "", sg_id):
                     findings.append(Finding(
                         title=(
                             f"[DEEP SCAN] Security Group '{sg_id}' Allows All Traffic "
@@ -346,7 +336,7 @@ def _check_lateral_movement(sgs: List[Dict]) -> List[Finding]:
                             "Implement micro-segmentation: separate security groups per service tier.",
                             "Enable VPC Flow Logs and GuardDuty for lateral movement detection.",
                         ],
-                        reference="MITRE ATT&CK T1021 (Remote Services); CIS AWS §5.x",
+                        reference="MITRE ATT&CK T1021 (Remote Services)",
                     ))
     return findings
 

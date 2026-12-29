@@ -58,8 +58,13 @@ def filter_severity(findings: List[Finding], severity_filter: Optional[List[str]
 
 # ── Text renderer ─────────────────────────────────────────────────────────────
 
-def render_text(findings: List[Finding], severity_filter: Optional[List[str]] = None) -> str:
+def render_text(findings: List[Finding], severity_filter: Optional[List[str]] = None,
+                color: bool = False) -> str:
+    posture = _posture(_count(findings))  # judged before filtering: hiding a finding does not fix it
     findings = filter_severity(_sorted(findings), severity_filter)
+
+    def paint(text: str, code: str) -> str:
+        return f"{code}{text}{_RESET}" if color else text
 
     lines: List[str] = []
     lines.append("=" * 72)
@@ -70,20 +75,20 @@ def render_text(findings: List[Finding], severity_filter: Optional[List[str]] = 
         lines.append("\n  No findings matched the specified criteria.\n")
     else:
         for i, f in enumerate(findings, 1):
-            color = _COLOR.get(f.severity, "")
-            lines.append(f"\n[{i:02d}] {color}{f.severity:8}{_RESET}  {f.title}")
+            severity = paint(f"{f.severity:8}", _COLOR.get(f.severity, ""))
+            lines.append(f"\n[{i:02d}] {severity}  {f.title}")
             lines.append(f"      Service     : {f.service}")
             lines.append(f"      Description : {f.description}")
             lines.append(f"      Impact      : {f.impact}")
-            lines.append(f"      Evidence    : {f.evidence}")
+            evidence = f.evidence.replace("\n", "\n" + " " * 20)  # keep multi-line JSON aligned
+            lines.append(f"      Evidence    : {evidence}")
             lines.append(f"      Reference   : {f.reference}")
-            lines.append(f"      Remediation :")
+            lines.append("      Remediation :")
             for step in f.remediation:
                 lines.append(f"        - {step}")
 
     lines.append("\n" + "=" * 72)
     counts = _count(findings)
-    posture = _posture(counts)
     posture_color = (
         _COLOR["CRITICAL"] if posture == "High Risk"
         else _COLOR["HIGH"] if posture == "Needs Improvement"
@@ -96,7 +101,7 @@ def render_text(findings: List[Finding], severity_filter: Optional[List[str]] = 
     lines.append(f"    Medium          : {counts['MEDIUM']}")
     lines.append(f"    Low             : {counts['LOW']}")
     lines.append(f"    Critical + High : {counts['CRITICAL'] + counts['HIGH']}")
-    lines.append(f"    Risk Posture    : {posture_color}{posture}{_RESET}")
+    lines.append(f"    Risk Posture    : {paint(posture, posture_color)}")
     lines.append("=" * 72)
 
     return "\n".join(lines)
@@ -105,6 +110,7 @@ def render_text(findings: List[Finding], severity_filter: Optional[List[str]] = 
 # ── JSON renderer ─────────────────────────────────────────────────────────────
 
 def render_json(findings: List[Finding], severity_filter: Optional[List[str]] = None) -> str:
+    posture = _posture(_count(findings))
     findings = filter_severity(_sorted(findings), severity_filter)
     counts = _count(findings)
 
@@ -116,7 +122,7 @@ def render_json(findings: List[Finding], severity_filter: Optional[List[str]] = 
             "medium": counts["MEDIUM"],
             "low": counts["LOW"],
             "critical_high_count": counts["CRITICAL"] + counts["HIGH"],
-            "risk_posture": _posture(counts),
+            "risk_posture": posture,
         },
         "findings": [
             {

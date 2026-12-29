@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DeployEverything",
+      "Effect": "Allow",
+      "Action": ["iam:PassRole", "ec2:RunInstances", "s3:*"],
+      "Resource": "*"
+    }
+  ]
+}
