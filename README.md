@@ -345,3 +345,7 @@ The tests run offline. They check every row in the tables above against one bad 
 
 **Bryan Jorge**
 [github.com/BryanJ417](https://github.com/BryanJ417)
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
