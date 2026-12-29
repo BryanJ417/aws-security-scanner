@@ -347,7 +347,8 @@ class TestS3Encryption:
         findings = check_s3(data)
         enc_findings = [f for f in findings if "Encryption" in f.title or "encryption" in f.description.lower()]
         assert enc_findings != []
-        assert enc_findings[0].severity == "HIGH"
+        # LOW, not HIGH: S3 has encrypted new objects by default since January 2023
+        assert enc_findings[0].severity == "LOW"
 
     def test_no_finding_when_encryption_present(self):
         data = {

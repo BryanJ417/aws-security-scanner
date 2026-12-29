@@ -2,29 +2,39 @@
 
 Checks
 ------
-- Instance with public IP and no SG restrictions               HIGH
+- IMDSv1 allowed (HttpTokens: optional)                        HIGH
+  (HttpTokens not set in a template: MEDIUM, depends on AMI/account)
 - Unencrypted EBS volumes (root or data)                       HIGH
-- IMDSv1 enabled (instance metadata service v1)                HIGH
 - UserData contains potential secrets (regex scan)             HIGH
+- Instance with public IP and no security groups listed        HIGH
 - [deep] EC2 instance with overly permissive instance profile  HIGH
-- Unrestricted egress on security group (0.0.0.0/0)            MEDIUM
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import re
 from typing import Any, Dict, List
 
 from scanner.detectors import register
+from scanner.helpers import cfn_resources, enabled, is_unresolved
 from scanner.report import Finding
 
-# Patterns that suggest hardcoded secrets in UserData
+# A value that is looked up at boot rather than hardcoded: $VAR, ${Param}, $(aws ...),
+# `aws ...`, {{resolve:secretsmanager:...}} or a <placeholder>.
+_NOT_A_LOOKUP = r"(?![\"']?(?:\$|`|\{\{|<))"
+
+# Patterns that suggest hardcoded secrets in UserData: (label, regex)
 _SECRET_PATTERNS = [
-    re.compile(r"(?i)(aws_access_key_id|aws_secret_access_key)\s*=\s*\S+"),
-    re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key)\s*[=:]\s*\S{8,}"),
-    re.compile(r"AKIA[0-9A-Z]{16}"),                   # AWS access key format
-    re.compile(r"(?i)bearer\s+[A-Za-z0-9\-_=.]{20,}"),
+    ("AWS access key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("AWS credential assignment", re.compile(
+        r"(?i)(aws_access_key_id|aws_secret_access_key|aws_session_token)[\"']?\s*[=:]\s*" + _NOT_A_LOOKUP + r"\S+")),
+    # (?<!:) skips Secrets Manager ARNs, which contain ":secret:<name>"
+    ("password/secret/token assignment", re.compile(
+        r"(?i)(?<!:)(password|passwd|secret|token|api[_-]?key)[\"']?\s*[=:]\s*" + _NOT_A_LOOKUP + r"\S{8,}")),
+    ("bearer token", re.compile(r"(?i)bearer\s+[A-Za-z0-9\-_=.]{20,}")),
 ]
 
 
@@ -37,34 +47,24 @@ def _snippet(obj: Any, max_len: int = 400) -> str:
 
 
 def _cfn_instances(data: Dict) -> List[Dict]:
-    instances = []
-    for res_name, res in data.get("Resources", {}).items():
-        if not isinstance(res, dict):
-            continue
-        if res.get("Type") == "AWS::EC2::Instance":
-            props = res.get("Properties", {})
-            if isinstance(props, dict):
-                instances.append({"_name": res_name, **props})
+    """Instances and launch templates, which take the same properties."""
+    instances = [{"_name": name, **props} for name, props in cfn_resources(data, "AWS::EC2::Instance")]
+    for name, props in cfn_resources(data, "AWS::EC2::LaunchTemplate"):
+        template = props.get("LaunchTemplateData")
+        if isinstance(template, dict):
+            instances.append({"_name": name, **template})
     return instances
 
 
 def _cfn_volumes(data: Dict) -> List[Dict]:
-    volumes = []
-    for res_name, res in data.get("Resources", {}).items():
-        if not isinstance(res, dict):
-            continue
-        if res.get("Type") == "AWS::EC2::Volume":
-            props = res.get("Properties", {})
-            if isinstance(props, dict):
-                volumes.append({"_name": res_name, **props})
+    volumes = [{"_name": name, **props} for name, props in cfn_resources(data, "AWS::EC2::Volume")]
     # Also pull block device mappings from instances
     for inst in _cfn_instances(data):
-        for bdm in inst.get("BlockDeviceMappings", []):
-            if not isinstance(bdm, dict):
-                continue
-            ebs = bdm.get("Ebs", {})
-            if isinstance(ebs, dict):
-                volumes.append({"_name": inst.get("_name", "unknown") + "/ebs", **ebs})
+        mappings = inst.get("BlockDeviceMappings")
+        for bdm in mappings if isinstance(mappings, list) else []:
+            # Mappings without Ebs are instance store or NoDevice entries
+            if isinstance(bdm, dict) and isinstance(bdm.get("Ebs"), dict):
+                volumes.append({"_name": inst["_name"] + "/ebs", **bdm["Ebs"]})
     return volumes
 
 
@@ -79,7 +79,35 @@ def _cli_instances(data: Dict) -> List[Dict]:
     for inst in data.get("Instances", []):
         if isinstance(inst, dict):
             instances.append(inst)
+    # aws ec2 describe-instance-attribute --attribute userData
+    if "UserData" in data and "InstanceId" in data:
+        instances.append(data)
     return instances
+
+
+def _plain_text(value: Any) -> str:
+    """Flatten UserData to text: Fn::Base64 / Fn::Sub / Fn::Join, {"Value": ...} and base64."""
+    if isinstance(value, dict):
+        if "Ref" in value:
+            return "${" + str(value["Ref"]) + "}"
+        if "Fn::Join" in value and isinstance(value["Fn::Join"], list) and len(value["Fn::Join"]) == 2:
+            separator, parts = value["Fn::Join"]
+            return str(separator).join(_plain_text(p) for p in parts) if isinstance(parts, list) else ""
+        if "Fn::GetAtt" in value:
+            return "${GetAtt}"
+        return "".join(_plain_text(v) for v in value.values())
+    if isinstance(value, list):  # Fn::Sub with a variable map: [text, {...}]
+        return _plain_text(value[0]) if value else ""
+    text = str(value or "")
+    try:
+        return base64.b64decode("".join(text.split()), validate=True).decode("utf-8")
+    except (binascii.Error, ValueError):
+        return text  # not base64
+
+
+def _redact(line: str) -> str:
+    """Keep the first few characters of the matched text so the finding is locatable."""
+    return line[:12] + "..." if "=" not in line and ":" not in line else re.split(r"[=:]", line)[0] + "=<redacted>"
 
 
 # ── checks ────────────────────────────────────────────────────────────────────
@@ -87,20 +115,49 @@ def _cli_instances(data: Dict) -> List[Dict]:
 def _check_imdsv1(data: Dict) -> List[Finding]:
     findings = []
 
-    # CLI output
+    # CLI output always states the effective value
     for inst in _cli_instances(data):
-        meta = inst.get("MetadataOptions", {})
-        if isinstance(meta, dict) and meta.get("HttpTokens", "optional") == "optional":
-            inst_id = inst.get("InstanceId", "unknown")
-            findings.append(_imdsv1_finding(inst_id, _snippet(meta)))
+        meta = inst.get("MetadataOptions")
+        if (isinstance(meta, dict) and meta.get("HttpTokens") == "optional"
+                and meta.get("HttpEndpoint") != "disabled"):
+            findings.append(_imdsv1_finding(inst.get("InstanceId", "unknown"), _snippet(meta)))
 
-    # CloudFormation
+    # Templates
     for inst in _cfn_instances(data):
-        meta = inst.get("MetadataOptions", {})
-        if not isinstance(meta, dict) or meta.get("HttpTokens", "optional") != "required":
-            findings.append(_imdsv1_finding(inst.get("_name", "unknown"), _snippet(meta or {})))
+        meta = inst.get("MetadataOptions") or {}
+        if not isinstance(meta, dict) or is_unresolved(meta) or meta.get("HttpEndpoint") == "disabled":
+            continue
+        tokens = meta.get("HttpTokens")
+        if tokens == "optional":
+            findings.append(_imdsv1_finding(inst["_name"], _snippet(meta)))
+        elif tokens is None and not inst.get("LaunchTemplate"):
+            findings.append(_imds_not_enforced_finding(inst["_name"]))
 
     return findings
+
+
+def _imds_not_enforced_finding(resource_name: str) -> Finding:
+    return Finding(
+        title=f"EC2 Instance '{resource_name}' Does Not Set HttpTokens (IMDSv2 Not Enforced)",
+        service="EC2",
+        severity="MEDIUM",
+        description=(
+            f"'{resource_name}' does not set MetadataOptions.HttpTokens. Whether IMDSv1 is allowed "
+            "then depends on the account default and the AMI (Amazon Linux 2023 requires IMDSv2, "
+            "many older AMIs do not)."
+        ),
+        impact=(
+            "If the defaults allow IMDSv1, an SSRF vulnerability in the application can read the "
+            "instance's IAM role credentials from the metadata service."
+        ),
+        evidence="MetadataOptions.HttpTokens is not set",
+        remediation=[
+            "Set MetadataOptions.HttpTokens: required (metadata_options { http_tokens = \"required\" } "
+            "in Terraform).",
+            "Set the account default: aws ec2 modify-instance-metadata-defaults --http-tokens required",
+        ],
+        reference="CIS AWS Foundations Benchmark v5.0.0 5.7; AWS Security Hub EC2.8",
+    )
 
 
 def _imdsv1_finding(resource_name: str, evidence: str) -> Finding:
@@ -128,7 +185,7 @@ def _imdsv1_finding(resource_name: str, evidence: str) -> Finding:
             "--http-tokens required",
             "Enable AWS Config rule 'ec2-imdsv2-check' for continuous compliance.",
         ],
-        reference="CIS AWS Foundations Benchmark v1.4 §5.6; CVE-2019-14750 (Capital One SSRF)",
+        reference="CIS AWS Foundations Benchmark v5.0.0 5.7; AWS Security Hub EC2.8",
     )
 
 
@@ -139,13 +196,13 @@ def _check_unencrypted_volumes(data: Dict) -> List[Finding]:
     for vol in data.get("Volumes", []):
         if not isinstance(vol, dict):
             continue
-        if not vol.get("Encrypted", False):
+        if not enabled(vol.get("Encrypted")):
             vol_id = vol.get("VolumeId", "unknown")
             findings.append(_unencrypted_vol_finding(vol_id, _snippet(vol)))
 
     # CloudFormation volumes
     for vol in _cfn_volumes(data):
-        if not vol.get("Encrypted", False):
+        if not enabled(vol.get("Encrypted")):
             findings.append(_unencrypted_vol_finding(vol.get("_name", "unknown"), _snippet(vol)))
 
     return findings
@@ -157,8 +214,8 @@ def _unencrypted_vol_finding(resource_name: str, evidence: str) -> Finding:
         service="EC2",
         severity="HIGH",
         description=(
-            f"EBS volume '{resource_name}' does not have encryption enabled. "
-            "Data written to this volume is stored in plaintext on AWS infrastructure."
+            f"EBS volume '{resource_name}' does not have encryption enabled. Unless EBS "
+            "encryption by default is turned on for the region, its data is stored unencrypted."
         ),
         impact=(
             "Data at rest (OS, application data, databases, swap) is unencrypted. "
@@ -174,7 +231,7 @@ def _unencrypted_vol_finding(resource_name: str, evidence: str) -> Finding:
             "In CloudFormation, set Encrypted: true and KmsKeyId on AWS::EC2::Volume resources.",
             "Enable AWS Config rule 'ec2-ebs-encryption-by-default'.",
         ],
-        reference="CIS AWS Foundations Benchmark v1.4 §2.2.1; NIST SP 800-53 SC-28",
+        reference="CIS AWS Foundations Benchmark v5.0.0 5.1.1; NIST SP 800-53 SC-28",
     )
 
 
@@ -182,31 +239,27 @@ def _check_userdata_secrets(data: Dict) -> List[Finding]:
     """Scan UserData for hardcoded secrets."""
     findings = []
 
-    def _scan_userdata(userdata: str, resource_name: str) -> None:
-        if not isinstance(userdata, str):
-            return
-        for pattern in _SECRET_PATTERNS:
+    def _scan_userdata(raw: Any, resource_name: str) -> None:
+        userdata = _plain_text(raw)
+        for label, pattern in _SECRET_PATTERNS:
             match = pattern.search(userdata)
             if match:
-                # Redact the actual value in evidence
-                start = max(0, match.start() - 20)
-                snippet = userdata[start: match.start() + 60].replace("\n", " ")
+                line_no = userdata.count("\n", 0, match.start()) + 1
                 findings.append(Finding(
                     title=f"Potential Secret/Credential Found in EC2 UserData for '{resource_name}'",
                     service="EC2",
                     severity="HIGH",
                     description=(
-                        f"EC2 instance '{resource_name}' UserData contains a string matching "
-                        f"a secret pattern: '{pattern.pattern}'. Hardcoded credentials in "
-                        "UserData are logged in CloudTrail, visible via the EC2 API, and "
+                        f"EC2 instance '{resource_name}' UserData contains what looks like "
+                        f"a hardcoded secret ({label}). UserData is visible via the EC2 API and "
                         "readable from inside the instance via the metadata service."
                     ),
                     impact=(
                         "Any IAM principal with ec2:DescribeInstanceAttribute can retrieve "
-                        "UserData via the API. Credentials here are effectively public to "
-                        "anyone with read access to the AWS account."
+                        "UserData via the API, so read access to EC2 is enough to "
+                        "obtain the credential."
                     ),
-                    evidence=f"Pattern '{pattern.pattern}' matched near: {snippet!r}",
+                    evidence=f"UserData line {line_no}: {_redact(match.group(0))}",
                     remediation=[
                         "Remove all credentials from UserData immediately.",
                         "Use AWS Systems Manager Parameter Store (SecureString) or Secrets Manager.",
@@ -214,43 +267,40 @@ def _check_userdata_secrets(data: Dict) -> List[Finding]:
                         "Use EC2 instance profiles (IAM roles) instead of embedding access keys.",
                         "Rotate any credentials that were present in UserData.",
                     ],
-                    reference="CIS AWS Foundations Benchmark v1.4 §3.x; OWASP Secrets Management",
+                    reference="CIS AWS Foundations Benchmark v5.0.0 1.17 (use instance roles); OWASP Secrets Management Cheat Sheet",
                 ))
                 break  # one finding per instance
 
     # CloudFormation
     for inst in _cfn_instances(data):
-        ud = inst.get("UserData", "")
-        _scan_userdata(str(ud), inst.get("_name", "unknown"))
+        _scan_userdata(inst.get("UserData"), inst.get("_name", "unknown"))
 
     # CLI output
     for inst in _cli_instances(data):
-        ud = inst.get("UserData", "")
-        _scan_userdata(str(ud), inst.get("InstanceId", "unknown"))
+        _scan_userdata(inst.get("UserData"), inst.get("InstanceId", "unknown"))
 
     return findings
 
 
 def _check_public_ip_no_sg(data: Dict) -> List[Finding]:
-    """Flag instances with public IPs that also have permissive or no security groups."""
+    """Flag instances that have a public IP but list no security groups."""
     findings = []
     for inst in _cli_instances(data):
         public_ip = inst.get("PublicIpAddress") or inst.get("PublicDnsName")
         if not public_ip:
             continue
-        sgs = inst.get("SecurityGroups", [])
-        if not sgs:
+        if inst.get("SecurityGroups") == []:
             findings.append(Finding(
                 title=f"EC2 Instance '{inst.get('InstanceId', 'unknown')}' Has Public IP But No Security Groups",
                 service="EC2",
                 severity="HIGH",
                 description=(
-                    "Instance has a public IP address but no security groups attached, "
-                    "leaving all ports open to inbound internet traffic."
+                    "Instance has a public IP address but its SecurityGroups list is empty. AWS "
+                    "normally attaches at least one group, so inbound filtering cannot be confirmed."
                 ),
                 impact=(
-                    "All TCP/UDP ports are reachable from the internet. Services like SSH, "
-                    "RDP, or application ports are exposed with no network-level access control."
+                    "If no security group applies, services like SSH, RDP or application ports may "
+                    "be reachable from the internet."
                 ),
                 evidence=_snippet({"InstanceId": inst.get("InstanceId"), "PublicIpAddress": public_ip}),
                 remediation=[
@@ -258,7 +308,7 @@ def _check_public_ip_no_sg(data: Dict) -> List[Finding]:
                     "Use AWS Systems Manager Session Manager for console access instead of SSH.",
                     "Place instances in private subnets with a NAT gateway for outbound traffic.",
                 ],
-                reference="CIS AWS Foundations Benchmark v1.4 §5.2",
+                reference="AWS Security Hub EC2.9 (public IPv4 address)",
             ))
     return findings
 
@@ -296,7 +346,7 @@ def _check_overly_permissive_instance_profile(data: Dict, deep_scan: bool) -> Li
                     "Use IAM Access Analyzer to identify and remove unused permissions.",
                     "Enforce IMDSv2 to reduce SSRF-based credential theft risk.",
                 ],
-                reference="MITRE ATT&CK T1552.005 (Cloud Instance Metadata API); CIS AWS §5.x",
+                reference="MITRE ATT&CK T1552.005 (Cloud Instance Metadata API)",
             ))
     return findings
 

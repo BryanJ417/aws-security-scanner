@@ -2,12 +2,15 @@
 
 Checks
 ------
-- CloudTrail disabled or no trails configured               CRITICAL
+- No trails configured                                      CRITICAL
+- Trail exists but is not logging                           CRITICAL
 - Log file validation not enabled                           HIGH
-- Trail not multi-region                                    MEDIUM
+- No multi-region trail                                     MEDIUM
 - CloudWatch Logs integration missing                       MEDIUM
-- S3 bucket logging disabled on CloudTrail bucket           MEDIUM
 - No SNS notification configured                            LOW
+
+`describe-trails` does not say whether a trail is logging. That comes from
+`get-trail-status`, which in turn has none of the trail's settings.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import json
 from typing import Any, Dict, List
 
 from scanner.detectors import register
+from scanner.helpers import cfn_resources, enabled
 from scanner.report import Finding
 
 
@@ -36,18 +40,12 @@ def _extract_trails(data: Dict) -> List[Dict]:
         if key in data and isinstance(data[key], list):
             trails.extend([t for t in data[key] if isinstance(t, dict)])
 
-    # aws cloudtrail get-trail-status wraps one trail
-    if "IsLogging" in data or "TrailARN" in data:
-        trails.append(data)
+    # aws cloudtrail get-trail
+    if isinstance(data.get("Trail"), dict):
+        trails.append(data["Trail"])
 
-    # CloudFormation
-    for res_name, res in data.get("Resources", {}).items():
-        if not isinstance(res, dict):
-            continue
-        if res.get("Type") == "AWS::CloudTrail::Trail":
-            props = res.get("Properties", {})
-            if isinstance(props, dict):
-                trails.append({"_name": res_name, "_cfn": True, **props})
+    for name, props in cfn_resources(data, "AWS::CloudTrail::Trail"):
+        trails.append({"_name": name, "_cfn": True, **props})
 
     return trails
 
@@ -79,7 +77,7 @@ def _check_no_trails(data: Dict, trails: List[Dict]) -> List[Finding]:
                 "Enable log file validation: --enable-log-file-validation",
                 "Integrate with CloudWatch Logs for real-time alerting.",
             ],
-            reference="CIS AWS Foundations Benchmark v1.4 §3.1; NIST SP 800-53 AU-2",
+            reference="CIS AWS Foundations Benchmark v5.0.0 3.1; NIST SP 800-53 AU-2",
         )]
     return []
 
@@ -87,9 +85,8 @@ def _check_no_trails(data: Dict, trails: List[Dict]) -> List[Finding]:
 def _check_trail_disabled(trails: List[Dict]) -> List[Finding]:
     findings = []
     for trail in trails:
-        # get-trail-status: IsLogging=false means explicitly stopped
-        if "IsLogging" in trail and trail["IsLogging"] is False:
-            name = trail.get("Name", trail.get("TrailARN", "unknown"))
+        if not trail.get("_cfn") and trail.get("IsLogging") is False:
+            name = trail.get("Name", trail.get("TrailARN", "unknown (get-trail-status output)"))
             findings.append(Finding(
                 title=f"CloudTrail Trail '{name}' Is Not Logging",
                 service="CloudTrail",
@@ -107,23 +104,22 @@ def _check_trail_disabled(trails: List[Dict]) -> List[Finding]:
                 remediation=[
                     f"Re-enable logging: aws cloudtrail start-logging --name {name}",
                     "Set up CloudWatch alarm on CloudTrail StopLogging API calls.",
-                    "Enable AWS Config rule 'cloud-trail-enabled'.",
+                    "Enable AWS Config rule 'cloudtrail-enabled'.",
                     "Configure an EventBridge rule to alert on StopLogging events.",
                 ],
-                reference="CIS AWS Foundations Benchmark v1.4 §3.1",
+                reference="CIS AWS Foundations Benchmark v5.0.0 3.1",
             ))
 
-        # CloudFormation: IsLogging=false or missing
+        # CloudFormation / Terraform
         if trail.get("_cfn"):
-            is_logging = trail.get("IsLogging", True)
-            if is_logging is False:
+            if not enabled(trail.get("IsLogging", True)):
                 name = trail.get("_name", trail.get("TrailName", "unknown"))
                 findings.append(Finding(
-                    title=f"CloudFormation Trail '{name}' Created With Logging Disabled",
+                    title=f"Trail '{name}' Created With Logging Disabled",
                     service="CloudTrail",
                     severity="CRITICAL",
                     description=(
-                        f"CloudFormation resource '{name}' deploys a CloudTrail trail with "
+                        f"Template resource '{name}' deploys a CloudTrail trail with "
                         "IsLogging: false, meaning the trail will be created but immediately stopped."
                     ),
                     impact="Trail will exist but capture no events from the moment of deployment.",
@@ -131,7 +127,7 @@ def _check_trail_disabled(trails: List[Dict]) -> List[Finding]:
                     remediation=[
                         "Set IsLogging: true on the AWS::CloudTrail::Trail resource.",
                     ],
-                    reference="CIS AWS Foundations Benchmark v1.4 §3.1",
+                    reference="CIS AWS Foundations Benchmark v5.0.0 3.1",
                 ))
     return findings
 
@@ -139,11 +135,11 @@ def _check_trail_disabled(trails: List[Dict]) -> List[Finding]:
 def _check_log_file_validation(trails: List[Dict]) -> List[Finding]:
     findings = []
     for trail in trails:
-        enabled = trail.get(
+        setting = trail.get(
             "LogFileValidationEnabled",
             trail.get("EnableLogFileValidation", None),
         )
-        if enabled is False or enabled is None and trail.get("_cfn"):
+        if not enabled(setting) and (setting is not None or trail.get("_cfn")):
             name = trail.get("Name", trail.get("_name", trail.get("TrailARN", "unknown")))
             findings.append(Finding(
                 title=f"CloudTrail Log File Validation Disabled for Trail '{name}'",
@@ -159,21 +155,21 @@ def _check_log_file_validation(trails: List[Dict]) -> List[Finding]:
                     "to cover their tracks. Without validation, tampered logs cannot be detected "
                     "during forensic investigation."
                 ),
-                evidence=_snippet({"Name": name, "LogFileValidationEnabled": enabled}),
+                evidence=_snippet({"Name": name, "LogFileValidationEnabled": setting}),
                 remediation=[
                     f"Enable validation: aws cloudtrail update-trail --name {name} "
                     "--enable-log-file-validation",
                     "In CloudFormation, set EnableLogFileValidation: true on the trail.",
                     "Restrict S3 bucket permissions to prevent log deletion.",
                 ],
-                reference="CIS AWS Foundations Benchmark v1.4 §3.2",
+                reference="CIS AWS Foundations Benchmark v5.0.0 3.2",
             ))
     return findings
 
 
 def _check_multi_region(trails: List[Dict]) -> List[Finding]:
     findings = []
-    any_multi_region = any(t.get("IsMultiRegionTrail", False) for t in trails)
+    any_multi_region = any(enabled(t.get("IsMultiRegionTrail")) for t in trails)
     if trails and not any_multi_region:
         findings.append(Finding(
             title="No Multi-Region CloudTrail Trail Configured",
@@ -195,7 +191,7 @@ def _check_multi_region(trails: List[Dict]) -> List[Finding]:
                 "In CloudFormation, set IsMultiRegionTrail: true.",
                 "Enable AWS Config rule 'multi-region-cloudtrail-enabled'.",
             ],
-            reference="CIS AWS Foundations Benchmark v1.4 §3.1",
+            reference="CIS AWS Foundations Benchmark v5.0.0 3.1",
         ))
     return findings
 
@@ -229,7 +225,7 @@ def _check_cloudwatch_integration(trails: List[Dict]) -> List[Finding]:
                     "console auth failures, and CloudTrail configuration changes.",
                     "Set CloudWatch alarms on these metric filters.",
                 ],
-                reference="CIS AWS Foundations Benchmark v1.4 §3.4–§3.14",
+                reference="CIS AWS Foundations Benchmark v1.4.0 3.4 (removed in later versions); AWS Security Hub CloudTrail.5",
             ))
     return findings
 
@@ -267,6 +263,9 @@ def _check_sns_notification(trails: List[Dict]) -> List[Finding]:
 
 @register
 def check_cloudtrail(data: Dict[str, Any], deep_scan: bool = False) -> List[Finding]:
+    if "IsLogging" in data:  # aws cloudtrail get-trail-status: logging state only
+        return _check_trail_disabled([data])
+
     trails = _extract_trails(data)
     if not trails and not any(k in data for k in ("trailList", "TrailList")):
         return []  # Input not CloudTrail data
